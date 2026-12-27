@@ -650,9 +650,143 @@
       if (reason) addLog(`[SSD1677] ${reason}`);
     }
 
+    const READER_ISLAND_TIMEOUT_MS = 5000;
+
     function fmtTime(sec) {
       const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
       return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    }
+
+    function fmtShortTime(sec) {
+      const clamped = Math.max(0, Math.floor(sec));
+      const m = Math.floor(clamped / 60), s = clamped % 60;
+      return `${m}:${String(s).padStart(2, '0')}`;
+    }
+
+    function drawAppleWaveform(startX, cy, count, gap, barW, playing, color, mutedColor) {
+      const pat6 = [
+        [7, 15, 22, 11, 18, 8],
+        [10, 20, 13, 21, 9, 14],
+        [6, 12, 19, 15, 22, 10]
+      ];
+      const pat5 = [
+        [6, 12, 18, 11, 7],
+        [9, 16, 12, 17, 8],
+        [6, 11, 17, 14, 9]
+      ];
+      const phase = Math.floor(state.elapsed) % 3;
+      const hs = count === 6 ? pat6[phase] : pat5[phase];
+      for (let i = 0; i < count; i++) {
+        const h = playing ? hs[i] : 4;
+        const bx = startX + i * gap;
+        const by = cy - h / 2;
+        ctx.fillStyle = playing ? color : mutedColor;
+        roundRectPath(bx, by, barW, h, barW / 2);
+        ctx.fill();
+      }
+    }
+
+    function drawAppleTransportIcons(cy, playing, col, prevCx = 148, midCx = 240, nextCx = 332) {
+      ctx.fillStyle = col;
+      // ⏪ 双左三角（上一曲）
+      const tw = 15, th = 10;
+      ctx.beginPath();
+      ctx.moveTo(prevCx, cy - th); ctx.lineTo(prevCx, cy + th); ctx.lineTo(prevCx - tw, cy);
+      ctx.closePath(); ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(prevCx + tw, cy - th); ctx.lineTo(prevCx + tw, cy + th); ctx.lineTo(prevCx, cy);
+      ctx.closePath(); ctx.fill();
+
+      // ⏸ / ▶ 居中主控
+      if (playing) {
+        roundRectPath(midCx - 13, cy - 14, 9, 28, 2.5); ctx.fill();
+        roundRectPath(midCx + 4, cy - 14, 9, 28, 2.5); ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(midCx - 10, cy - 14); ctx.lineTo(midCx - 10, cy + 14); ctx.lineTo(midCx + 15, cy);
+        ctx.closePath(); ctx.fill();
+      }
+
+      // ⏩ 双右三角（下一曲）
+      ctx.beginPath();
+      ctx.moveTo(nextCx - tw, cy - th); ctx.lineTo(nextCx - tw, cy + th); ctx.lineTo(nextCx, cy);
+      ctx.closePath(); ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(nextCx, cy - th); ctx.lineTo(nextCx, cy + th); ctx.lineTo(nextCx + tw, cy);
+      ctx.closePath(); ctx.fill();
+    }
+
+    function drawReaderMusicIsland() {
+      const tr = TRACKS[state.trackIdx];
+      const ix = 16, iy = 14, iw = 448, ih = 172, ir = 32;
+
+      // 细白外描边护栏（压在深色漫画网点上也能清晰浮出）
+      ctx.fillStyle = EPD_BG;
+      roundRectPath(ix - 2, iy - 2, iw + 4, ih + 4, ir + 2);
+      ctx.fill();
+
+      // 灵动岛纯黑圆角浮窗主体
+      ctx.fillStyle = EPD_INK;
+      roundRectPath(ix, iy, iw, ih, ir);
+      ctx.fill();
+
+      // 1. 左侧圆角迷你专辑封面 (58×58, r=12)
+      const cx = 34, cy = 30, cs = 58;
+      ctx.save();
+      roundRectPath(cx, cy, cs, cs, 12);
+      ctx.clip();
+      const im = coverImgs[tr.coverKey];
+      if (im && im.complete && im.naturalWidth > 0) {
+        ctx.drawImage(im, cx, cy, cs, cs);
+      } else {
+        ctx.fillStyle = '#2A2A27'; ctx.fillRect(cx, cy, cs, cs);
+        ctx.strokeStyle = EPD_BG; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.arc(cx + cs / 2, cy + cs / 2, 18, 0, Math.PI * 2); ctx.stroke();
+        ctx.beginPath(); ctx.arc(cx + cs / 2, cy + cs / 2, 6, 0, Math.PI * 2); ctx.fillStyle = EPD_BG; ctx.fill();
+      }
+      ctx.restore();
+      ctx.strokeStyle = 'rgba(234,232,223,0.22)';
+      ctx.lineWidth = 1;
+      roundRectPath(cx, cy, cs, cs, 12);
+      ctx.stroke();
+
+      // 2. 中部歌名（白粗） + 歌手（浅灰）
+      ctx.textAlign = 'left';
+      ctx.fillStyle = EPD_BG;
+      ctx.font = `700 18px ${FONT_UI}`;
+      ctx.fillText(clipText(tr.title, 266, ctx.font), 106, 36);
+      ctx.fillStyle = '#B0AEA5';
+      ctx.font = `400 14px ${FONT_UI}`;
+      ctx.fillText(clipText(tr.artist, 266, ctx.font), 106, 63);
+
+      // 3. 右上 6 柱声波 + 右下实时音量
+      drawAppleWaveform(396, 48, 6, 8, 3.5, state.playing, EPD_BG, '#78766E');
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#B0AEA5';
+      ctx.font = `500 12px ${FONT_UI}`;
+      ctx.fillText(`音量 ${state.volume}%`, 444, 65);
+
+      // 4. 中部圆角进度条（左已播 · 右负剩余时间，严格对齐手机灵动岛）
+      const remSec = Math.max(0, tr.total - state.elapsed);
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#A8A69D';
+      ctx.font = `500 12px ${FONT_UI}`;
+      ctx.fillText(fmtShortTime(state.elapsed), 34, 99);
+      ctx.textAlign = 'right';
+      ctx.fillText(`-${fmtShortTime(remSec)}`, 446, 99);
+      ctx.textAlign = 'left';
+
+      const bx = 78, by = 103, bw = 316, bh = 6;
+      ctx.fillStyle = '#4B4A45';
+      roundRectPath(bx, by, bw, bh, 3);
+      ctx.fill();
+      const fillW = Math.max(6, Math.round(bw * Math.min(state.elapsed, tr.total) / Math.max(1, tr.total)));
+      ctx.fillStyle = EPD_BG;
+      roundRectPath(bx, by, fillW, bh, 3);
+      ctx.fill();
+
+      // 5. 底部纯粹三键居中播控（无多余收藏/投屏图标）
+      drawAppleTransportIcons(148, state.playing, EPD_BG, 148, 240, 332);
     }
 
     function roundRectPath(x, y, w, h, r) {
@@ -973,28 +1107,22 @@
         y += 14;
       }
 
-      // 底部状态栏：根据是否处于「拨轮音乐控制模式」动态切换！
+      // 底部极简阅读状态栏（保持纯粹不拥挤）
       ctx.fillStyle = EPD_INK;
       ctx.fillRect(24, 738, 432, 1.5);
-      if (state.readerMusicMode) {
-        const rem = Math.max(1, Math.ceil((state.readerMusicExpireAt - Date.now()) / 1000));
-        ctx.fillStyle = EPD_INK;
-        ctx.fillRect(24, 744, 432, 42);
-        ctx.fillStyle = EPD_BG;
-        ctx.font = `700 14px ${FONT_UI}`;
-        const tr = TRACKS[state.trackIdx];
-        const barTxt = `[临时调音 ${rem}s后回翻页] ${state.volume}% ${state.playing ? '[播]' : '[停]'} ${tr.title}`;
-        ctx.fillText(clipText(barTxt, 412, ctx.font), 34, 757);
-      } else {
-        ctx.fillStyle = EPD_DARK;
-        ctx.font = `500 14px ${FONT_UI}`;
-        const tr = TRACKS[state.trackIdx];
-        ctx.fillText(state.showHints ? `第 ${state.bookPage + 1}/${book.pages.length} 页 · 上下拨直接翻页` : `第 ${state.bookPage + 1}/${book.pages.length} 页`, 28, 754);
-        ctx.textAlign = 'right';
-        ctx.fillText(state.playing
-          ? (state.showHints ? `♪ ${tr.title} · PWR临时调音` : `♪ ${tr.title}`)
-          : (state.showHints ? '中键菜单 · PWR临时调音' : `${book.progress}%`), 452, 754);
-        ctx.textAlign = 'left';
+      ctx.fillStyle = EPD_DARK;
+      ctx.font = `500 14px ${FONT_UI}`;
+      const tr = TRACKS[state.trackIdx];
+      ctx.fillText(state.showHints ? `第 ${state.bookPage + 1}/${book.pages.length} 页 · 上下拨直接翻页` : `第 ${state.bookPage + 1}/${book.pages.length} 页`, 28, 754);
+      ctx.textAlign = 'right';
+      ctx.fillText(state.playing
+        ? (state.showHints ? `♪ ${tr.title} · PWR灵动岛` : `♪ ${tr.title}`)
+        : (state.showHints ? '中键菜单 · PWR灵动岛' : `${book.progress}%`), 452, 754);
+      ctx.textAlign = 'left';
+
+      // 顶部灵动岛音乐浮窗（短按 PWR 呼出，5 秒无操作自动消失）
+      if (state.readerMusicMode && !state.readerMenuOpen) {
+        drawReaderMusicIsland();
       }
 
       // 阅读快捷菜单弹窗（按中键呼出）
@@ -1045,16 +1173,9 @@
         ctx.textAlign = 'left';
       }
 
-      // 极简右下角页码与模式胶囊（不遮挡分镜主体）
+      // 顶部灵动岛音乐浮窗（短按 PWR 呼出，5 秒无操作自动消失）或极简右下角页码胶囊
       if (state.readerMusicMode) {
-        const rem = Math.max(1, Math.ceil((state.readerMusicExpireAt - Date.now()) / 1000));
-        ctx.fillStyle = EPD_INK;
-        ctx.fillRect(16, 742, 448, 44);
-        ctx.fillStyle = EPD_BG;
-        ctx.font = `700 14px ${FONT_UI}`;
-        const tr = TRACKS[state.trackIdx];
-        const barTxt = `[临时调音 ${rem}s后回翻页] ${state.volume}% ${state.playing ? '[播]' : '[停]'} ${tr.title}`;
-        ctx.fillText(clipText(barTxt, 424, ctx.font), 28, 756);
+        drawReaderMusicIsland();
       } else if (state.showHints) {
         const tag = `${state.mangaPage + 1}/3 · ${state.manga4Gray ? 'XTCH 4灰阶' : 'XTC 1-bit'}`;
         ctx.font = `600 12px ${FONT_UI}`;
@@ -1377,12 +1498,66 @@
 
     function renderPocketLock() {
       const tr = TRACKS[state.trackIdx];
-      drawBorderlessCover(64, 128, 352, tr);
-      ctx.fillStyle = EPD_INK; ctx.textAlign = 'center';
-      ctx.font = `700 22px ${FONT_UI}`; ctx.fillText(tr.title, 240, 516);
-      ctx.fillStyle = EPD_DARK; ctx.font = `400 16px ${FONT_UI}`; ctx.fillText(tr.artist, 240, 554);
+
+      // 1. 顶部极简时间日期（无灵动岛、无多余状态栏图标）
+      const now = new Date();
+      const wks = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+      const hh = String(now.getHours()).padStart(2, '0');
+      const mm = String(now.getMinutes()).padStart(2, '0');
+      const dateHeader = `${hh}:${mm}  ${now.getMonth() + 1}月${now.getDate()}日${wks[now.getDay()]}`;
+      ctx.fillStyle = EPD_INK;
+      ctx.textAlign = 'center';
+      ctx.font = `600 20px ${FONT_UI}`;
+      ctx.fillText(dateHeader, 240, 32);
+
+      // 2. 居中大尺寸无边框直角 4 灰阶专辑封面 (396×396)
+      drawBorderlessCover(42, 84, 396, tr);
+
+      // 3. 底部圆角柔灰播放器卡片（无多余收藏/投屏/手电筒/相机图标）
+      const cx = 24, cy = 524, cw = 432, ch = 220, cr = 28;
+      ctx.fillStyle = '#E2E0D6';
+      roundRectPath(cx, cy, cw, ch, cr);
+      ctx.fill();
+      ctx.strokeStyle = '#9D9B92';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      // 居中歌名 & 歌手 + 右侧细腻 5 柱声波
+      ctx.fillStyle = EPD_INK;
+      ctx.textAlign = 'center';
+      ctx.font = `700 20px ${FONT_UI}`;
+      ctx.fillText(clipText(tr.title, 286, ctx.font), 240, 548);
+      ctx.fillStyle = EPD_DARK;
+      ctx.font = `400 15px ${FONT_UI}`;
+      ctx.fillText(clipText(tr.artist, 286, ctx.font), 240, 578);
+      drawAppleWaveform(404, 570, 5, 7, 3, state.playing, EPD_DARK, '#9D9B92');
+
+      // 进度条（左已播 · 右负剩余时间）
+      const remSec = Math.max(0, tr.total - state.elapsed);
       ctx.textAlign = 'left';
-      drawFooterBar('按 PWR 或长按中键解锁');
+      ctx.fillStyle = EPD_DARK;
+      ctx.font = `500 13px ${FONT_UI}`;
+      ctx.fillText(fmtShortTime(state.elapsed), 44, 620);
+      ctx.textAlign = 'right';
+      ctx.fillText(`-${fmtShortTime(remSec)}`, 436, 620);
+      ctx.textAlign = 'left';
+
+      const bx = 86, by = 625, bw = 308, bh = 6;
+      ctx.fillStyle = '#C5C3B9';
+      roundRectPath(bx, by, bw, bh, 3);
+      ctx.fill();
+      const fillW = Math.max(6, Math.round(bw * Math.min(state.elapsed, tr.total) / Math.max(1, tr.total)));
+      ctx.fillStyle = EPD_INK;
+      roundRectPath(bx, by, fillW, bh, 3);
+      ctx.fill();
+
+      // 纯粹三键居中播控（⏪ · ⏸/▶ · ⏩）
+      drawAppleTransportIcons(692, state.playing, EPD_INK, 148, 240, 332);
+
+      // 底部极简手势条（无文字干扰）
+      ctx.fillStyle = '#B8B6AC';
+      roundRectPath(184, 776, 112, 4, 2);
+      ctx.fill();
     }
 
     function getFilteredTracks() {
@@ -1603,7 +1778,7 @@
       home: { title: '主界面 · 双核视觉 (书+黑胶)', hint: '上半区在读主书 + 中部 Hi-Fi 音乐 + 底部 5 枚矢量 Dock：短拨切焦点、中键进入；在读区长拨可切最近 3 本书，任意处长按中键直达音乐！' },
       library: { title: '本地书库 / TF卡', hint: '支持 /books 电子书与 /music 无损音乐直开，拨轮选文件、中键直接打开。' },
       manga: { title: 'XTCH 4灰阶漫画 · 暮雨车站', hint: '上/下拨或点左右半屏翻页（共3页）；按中键或点画面中央可在「XTCH 4灰阶网点」与「XTC 1-bit极速」之间秒切对比；短按 PWR 可边听歌边调音！' },
-      reader: { title: 'EPUB/TXT 边听歌边看书', hint: '默认就是「翻页模式」：后台照常播歌，上/下拨直接翻书页！想临时调音量/切歌按一下 PWR，4.5秒无操作自动回翻页！' },
+      reader: { title: 'EPUB/TXT 边听歌边看书', hint: '默认「翻页模式」后台持续播歌；短按 PWR 或轻点页眉即可弹出顶部「灵动岛」音乐浮窗（调音/切歌/暂停），5 秒无操作自动消失回纯阅读！' },
       apps: { title: '应用中心', hint: '已编译包含 Hi-Fi 音乐、阅读统计、待机时钟、电子木鱼等原生应用，中键即可点开体验。' },
       stats: { title: '阅读统计热力图', hint: '4 灰阶阅读打卡热力图与各书目进度，按 BOOT 返回应用中心。' },
       standby: { title: '桌面待机时钟', hint: '低功耗桌面大字体时钟，支持中键控制后台音乐播放/暂停。' },
@@ -1781,7 +1956,7 @@
           else if (act === 'down') { state.readerMenuSel = (state.readerMenuSel + 1) % 5; triggerEinkRefresh('FAST'); }
           else if (act === 'boot') { state.readerMenuOpen = false; triggerEinkRefresh('FAST'); }
           else if (act === 'func') {
-            if (state.readerMenuSel === 0) { state.readerMusicMode = !state.readerMusicMode; if (state.readerMusicMode) state.readerMusicExpireAt = Date.now() + 4500; state.readerMenuOpen = false; addLog(`[Reader] 拨轮已切换为：${state.readerMusicMode ? '🎵 临时调音（4.5s自动回翻页）' : '📖 翻页模式'}`); triggerEinkRefresh('FAST'); }
+            if (state.readerMenuSel === 0) { state.readerMusicMode = !state.readerMusicMode; if (state.readerMusicMode) state.readerMusicExpireAt = Date.now() + READER_ISLAND_TIMEOUT_MS; state.readerMenuOpen = false; addLog(`[Reader] 拨轮已切换为：${state.readerMusicMode ? '🎵 顶部灵动岛播控（5s无操作自动消失）' : '📖 翻页模式'}`); triggerEinkRefresh('FAST'); }
             else if (state.readerMenuSel === 1) { state.readerMenuOpen = false; gotoScreen('music_cover'); return; }
             else if (state.readerMenuSel === 2) { state.readerFontIdx = (state.readerFontIdx + 1) % FONT_SIZES.length; triggerEinkRefresh('FAST', `阅读字号 -> ${FONT_SIZES[state.readerFontIdx].name}`); }
             else if (state.readerMenuSel === 3) { state.bookIdx = (state.bookIdx + 1) % BOOKS.length; state.bookPage = 0; state.readerMenuOpen = false; triggerEinkRefresh('HALF', `切换书籍 -> ${BOOKS[state.bookIdx].title}`); }
@@ -1792,18 +1967,18 @@
         }
         if (act === 'pwrShort') {
           state.readerMusicMode = !state.readerMusicMode;
-          if (state.readerMusicMode) state.readerMusicExpireAt = Date.now() + 4500;
-          addLog(`[Reader] 短按 PWR(IO1) -> ${state.readerMusicMode ? '进入临时调音/切歌（4.5秒无操作自动恢复翻页）' : '立即恢复翻页模式'}`);
+          if (state.readerMusicMode) state.readerMusicExpireAt = Date.now() + READER_ISLAND_TIMEOUT_MS;
+          addLog(`[Reader] 短按 PWR(IO1) -> ${state.readerMusicMode ? '弹出顶部灵动岛播控（5 秒无操作自动消失）' : '收起灵动岛，恢复翻页模式'}`);
           triggerEinkRefresh('FAST'); draw(); return;
         }
         if (state.readerMusicMode) {
-          if (act === 'up') { state.volume = Math.min(100, state.volume + 5); state.readerMusicExpireAt = Date.now() + 4500; triggerEinkRefresh('FAST', `阅读状态栏局刷 · 音量 ${state.volume}% (4.5s后回翻页)`); }
-          else if (act === 'down') { state.volume = Math.max(0, state.volume - 5); state.readerMusicExpireAt = Date.now() + 4500; triggerEinkRefresh('FAST', `阅读状态栏局刷 · 音量 ${state.volume}% (4.5s后回翻页)`); }
-          else if (act === 'upLong') { state.readerMusicExpireAt = Date.now() + 4500; switchTrack(-1); return; }
-          else if (act === 'downLong') { state.readerMusicExpireAt = Date.now() + 4500; switchTrack(+1); return; }
-          else if (act === 'func') { state.readerMusicExpireAt = Date.now() + 4500; togglePlay(); return; }
+          if (act === 'up') { state.volume = Math.min(100, state.volume + 5); state.readerMusicExpireAt = Date.now() + READER_ISLAND_TIMEOUT_MS; triggerEinkRefresh('FAST', `灵动岛局刷 · 音量 ${state.volume}% (5s后自动消失)`); }
+          else if (act === 'down') { state.volume = Math.max(0, state.volume - 5); state.readerMusicExpireAt = Date.now() + READER_ISLAND_TIMEOUT_MS; triggerEinkRefresh('FAST', `灵动岛局刷 · 音量 ${state.volume}% (5s后自动消失)`); }
+          else if (act === 'upLong') { state.readerMusicExpireAt = Date.now() + READER_ISLAND_TIMEOUT_MS; switchTrack(-1); return; }
+          else if (act === 'downLong') { state.readerMusicExpireAt = Date.now() + READER_ISLAND_TIMEOUT_MS; switchTrack(+1); return; }
+          else if (act === 'func') { state.readerMusicExpireAt = Date.now() + READER_ISLAND_TIMEOUT_MS; togglePlay(); return; }
           else if (act === 'funcLong') { state.readerMusicMode = false; gotoScreen('music_cover'); return; }
-          else if (act === 'boot') { state.readerMusicMode = false; addLog('[Reader] 退出临时调音，恢复翻页（不离开当前书页）'); triggerEinkRefresh('FAST'); }
+          else if (act === 'boot') { state.readerMusicMode = false; addLog('[Reader] 收起灵动岛，恢复纯翻页阅读'); triggerEinkRefresh('FAST'); }
           draw(); return;
         } else {
           const book = BOOKS[state.bookIdx];
@@ -1819,16 +1994,17 @@
       if (state.screen === 'manga') {
         if (act === 'pwrShort') {
           state.readerMusicMode = !state.readerMusicMode;
-          if (state.readerMusicMode) state.readerMusicExpireAt = Date.now() + 4500;
-          addLog(`[漫画] 短按 PWR -> ${state.readerMusicMode ? '临时调音(4.5s自动回翻页)' : '恢复翻页'}`);
+          if (state.readerMusicMode) state.readerMusicExpireAt = Date.now() + READER_ISLAND_TIMEOUT_MS;
+          addLog(`[漫画] 短按 PWR -> ${state.readerMusicMode ? '弹出顶部灵动岛播控（5 秒自动消失）' : '收起灵动岛'}`);
           triggerEinkRefresh('FAST'); draw(); return;
         }
         if (state.readerMusicMode) {
-          if (act === 'up') { state.volume = Math.min(100, state.volume + 5); state.readerMusicExpireAt = Date.now() + 4500; triggerEinkRefresh('FAST', `漫画页调音 ${state.volume}%`); }
-          else if (act === 'down') { state.volume = Math.max(0, state.volume - 5); state.readerMusicExpireAt = Date.now() + 4500; triggerEinkRefresh('FAST', `漫画页调音 ${state.volume}%`); }
-          else if (act === 'upLong') { state.readerMusicExpireAt = Date.now() + 4500; switchTrack(-1); return; }
-          else if (act === 'downLong') { state.readerMusicExpireAt = Date.now() + 4500; switchTrack(+1); return; }
-          else if (act === 'func') { state.readerMusicExpireAt = Date.now() + 4500; togglePlay(); return; }
+          if (act === 'up') { state.volume = Math.min(100, state.volume + 5); state.readerMusicExpireAt = Date.now() + READER_ISLAND_TIMEOUT_MS; triggerEinkRefresh('FAST', `漫画灵动岛 · 音量 ${state.volume}%`); }
+          else if (act === 'down') { state.volume = Math.max(0, state.volume - 5); state.readerMusicExpireAt = Date.now() + READER_ISLAND_TIMEOUT_MS; triggerEinkRefresh('FAST', `漫画灵动岛 · 音量 ${state.volume}%`); }
+          else if (act === 'upLong') { state.readerMusicExpireAt = Date.now() + READER_ISLAND_TIMEOUT_MS; switchTrack(-1); return; }
+          else if (act === 'downLong') { state.readerMusicExpireAt = Date.now() + READER_ISLAND_TIMEOUT_MS; switchTrack(+1); return; }
+          else if (act === 'func') { state.readerMusicExpireAt = Date.now() + READER_ISLAND_TIMEOUT_MS; togglePlay(); return; }
+          else if (act === 'funcLong') { state.readerMusicMode = false; gotoScreen('music_cover'); return; }
           else if (act === 'boot') { state.readerMusicMode = false; triggerEinkRefresh('FAST'); }
           draw(); return;
         }
@@ -2178,10 +2354,11 @@
     function demoReadWithMusic() {
       state.bookIdx = 0;
       state.readerMenuOpen = false;
-      state.readerMusicMode = false; // 默认直接是翻页模式，同时后台继续播歌！
       if (state.hpInserted) state.playing = true;
+      state.readerMusicMode = true;
+      state.readerMusicExpireAt = Date.now() + READER_ISLAND_TIMEOUT_MS;
       gotoScreen('reader');
-      addLog('[边听边看] 音乐在 Core 0 后台继续播放！现在上/下拨直接翻书页；想调音量按一下 PWR（4.5秒后自动回翻页）！');
+      addLog('[边听边看] 顶部灵动岛已弹出（5 秒无操作自动消失恢复纯翻页）！随时按 PWR 或轻点页眉可再次呼出。');
     }
 
     // 绑定顶栏跳转
@@ -2191,6 +2368,13 @@
         if (dst === 'sleep') {
           if (state.screen !== 'sleep') state.prevScreen = state.screen;
           gotoScreen('sleep', false);
+        } else if (dst === 'reader') {
+          state.readerMenuOpen = false;
+          if (state.playing) {
+            state.readerMusicMode = true;
+            state.readerMusicExpireAt = Date.now() + READER_ISLAND_TIMEOUT_MS;
+          }
+          gotoScreen('reader');
         } else {
           gotoScreen(dst);
         }
@@ -2208,12 +2392,12 @@
       else if (e.key.toLowerCase() === 's') { triggerSleepToggle(); }
     });
 
-    // 真实 1 秒时钟：进度条按刷新档位（默认每 1 秒）平滑跳动 + 同步歌词流式换句 + 临时调音 4.5s 自动回翻页
+    // 真实 1 秒时钟：进度条按刷新档位平滑跳动 + 同步歌词流式换句 + 顶部灵动岛 5 秒无操作自动消失
     setInterval(() => {
       if ((state.screen === 'reader' || state.screen === 'manga') && state.readerMusicMode) {
         if (Date.now() >= state.readerMusicExpireAt) {
           state.readerMusicMode = false;
-          addLog('[Reader] 4.5 秒无调音操作 -> 自动恢复「📖 翻页模式」，继续看书不卡手！');
+          addLog('[Reader] 5 秒无操作 -> 顶部灵动岛自动消失，恢复纯净翻页模式！');
           triggerEinkRefresh('FAST');
         }
         draw();
@@ -2276,7 +2460,14 @@
       }
 
       if (state.screen === 'music_cover' || state.screen === 'music_lyrics') {
-        if (state.pocketLocked) { togglePocketLockDemo(); return; }
+        if (state.pocketLocked) {
+          if (y >= 655 && y <= 736 && x >= 88 && x <= 392) {
+            if (x < 194) { switchTrack(-1); return; }
+            if (x > 286) { switchTrack(+1); return; }
+            togglePlay(); return;
+          }
+          togglePocketLockDemo(); return;
+        }
         if (state.screen === 'music_cover' && y >= 62 && y <= 425) { gotoScreen('music_lyrics', false); return; }
         if (state.screen === 'music_lyrics' && y >= 100 && y <= 610) { gotoScreen('music_cover', false); return; }
         if (y >= 630 && y <= 750) {
@@ -2322,6 +2513,16 @@
       if (state.screen === 'woodfish') { hw('func'); return; }
 
       if (state.screen === 'manga') {
+        if (state.readerMusicMode && y >= 14 && y <= 186 && x >= 16 && x <= 464) {
+          if (y >= 122) {
+            if (x < 194) { hw('upLong'); return; }
+            if (x > 286) { hw('downLong'); return; }
+            hw('func'); return;
+          }
+          if (x >= 380) { hw('up'); return; }
+          state.readerMusicMode = false; gotoScreen('music_cover'); return;
+        }
+        if (!state.readerMusicMode && y <= 46) { hw('pwrShort'); return; }
         if (x < 150) { hw('up'); return; }
         if (x > 330) { hw('down'); return; }
         hw('func'); return;
@@ -2333,6 +2534,16 @@
           if (idx >= 0 && idx < 5) { state.readerMenuSel = idx; hw('func'); return; }
           state.readerMenuOpen = false; triggerEinkRefresh('FAST'); draw(); return;
         }
+        if (state.readerMusicMode && y >= 14 && y <= 186 && x >= 16 && x <= 464) {
+          if (y >= 122) {
+            if (x < 194) { hw('upLong'); return; }
+            if (x > 286) { hw('downLong'); return; }
+            hw('func'); return;
+          }
+          if (x >= 380) { hw('up'); return; }
+          state.readerMusicMode = false; gotoScreen('music_cover'); return;
+        }
+        if (!state.readerMusicMode && (y <= 46 || y >= 736)) { hw('pwrShort'); return; }
         if (x < 150) { hw('up'); return; }
         if (x > 330) { hw('down'); return; }
         hw('func'); return;
